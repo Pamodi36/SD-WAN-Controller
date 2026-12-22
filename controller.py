@@ -20,6 +20,25 @@ from dataclasses import dataclass, asdict
 
 LOGGER = logging.getLogger("sdwan-controller")
 
+
+def _validate_relay_host(raw: str | None) -> str | None:
+    value = (raw or "").strip()
+    return str(ipaddress.IPv4Address(value)) if value else None
+
+
+# Example: "wg-upl1-upl2:51821,wg-upl2-upl1:51822" -> {"wg-upl1-upl2": 51821, "wg-upl2-upl1": 51822}
+def _parse_relay_ports(raw: str | None) -> dict[str, int]:
+    ports: dict[str, int] = {}
+    for item in (raw or "").split(","):
+        if not item.strip():
+            continue
+        name, sep, port_str = item.strip().rpartition(":")
+        port = int(port_str.strip()) if sep and name.strip() else 0
+        if not (1 <= port <= 65535):
+            raise ValueError(f"Invalid relay port mapping {item!r}; expected tunnel:port")
+        ports[name.strip()] = port
+    return ports
+
 def _json_request(method: str, url: str, body: dict | None = None) -> dict:
     data = None if body is None else json.dumps(body).encode()
 
@@ -61,8 +80,15 @@ class CPE:
     data: dict
 
 class Controller:
-    def __init__(self, clixon_port: int = 8383):
+    def __init__(
+        self,
+        clixon_port: int = 8383,
+        relay_host: str | None = None,
+        relay_ports: dict[str, int] | None = None,
+    ):
         self.clixon_port = clixon_port
+        self.relay_host = _validate_relay_host(relay_host)  # Public relay IPv4 (None disables relay)
+        self.relay_ports = dict(relay_ports or {})  # Optional {tunnel_name: udp_port} relay overrides
         self.cpes: dict[str, CPE] = {}
         self.lock = threading.RLock()
 
@@ -178,30 +204,39 @@ class Controller:
     def _sdwan(data: dict) -> dict:
         return data.get("sdwan-cpe:sdwan", data.get("sdwan", {}))
 
-    def _wan_address(self, remote: CPE, bind_wan_link: str) -> str | None:
-        data = self._get(self._state_url(remote.management_ip))
+    # Return {wan_name: wan_link_state_dict} (ipv4-address, nat-type, public-ip, ...) for all WAN links on the CPE.
+    def _wan_states(self, cpe: CPE) -> dict[str, dict]:
+        data = self._get(self._state_url(cpe.management_ip))
         state = data.get("sdwan-cpe:state", data.get("state", {}))
+        return {link["name"]: link for link in state.get("wan-link-state", []) if link.get("name")}
 
-        for link in state.get("wan-link-state", []):
-            if link.get("name") == bind_wan_link:
-                address = link.get("ipv4-address")
+    @staticmethod
+    def _is_public_ipv4(address: str | None) -> bool:
+        try:
+            return bool(address) and ipaddress.IPv4Address(address).is_global
+        except ValueError:
+            return False
 
-                if address:
-                    return address
+    # Decide whether a tunnel must go through the relay (True) or connect directly (False).
+    def _needs_relay(self, local_wan: dict, remote_wan: dict) -> bool:
+        if not self.relay_host:  # Relay disabled -> direct
+            return False
+        if local_wan.get("nat-type") in ("none", "skipped") or remote_wan.get("nat-type") in ("none", "skipped"):  # No NAT or STUN skipped -> direct
+            return False
+        if self._is_public_ipv4(local_wan.get("ipv4-address")) or self._is_public_ipv4(remote_wan.get("ipv4-address")):  # Either side directly reachable on a public IP -> direct
+            return False
+        local_pub, remote_pub = local_wan.get("public-ip"), remote_wan.get("public-ip")
+        # Both behind NAT with STUN public IPs: relay only if they egress through different NATs (missing IP -> direct fallback).
+        return bool(local_pub and remote_pub and local_pub != remote_pub)
 
-                LOGGER.warning(
-                    "No live IPv4 address for %s/%s",
-                    remote.id,
-                    bind_wan_link,
-                )
-                return None
-
-        LOGGER.warning(
-            "No WAN state for %s/%s",
-            remote.id,
-            bind_wan_link,
-        )
-        return None
+    # Pick the relay UDP port from relay_ports (by local or remote tunnel name); return None if an explicit map omits it, or fall back to remote local-port when relay_ports is empty.
+    def _resolve_relay_port(self, local_tunnel: dict, remote_tunnel: dict) -> int | None:
+        for name in (local_tunnel.get("name"), remote_tunnel.get("name")):
+            if name in self.relay_ports:
+                return self.relay_ports[name]
+        if self.relay_ports:
+            return None
+        return int(remote_tunnel.get("local-port") or 51820)
 
 
     @staticmethod
@@ -394,13 +429,13 @@ class Controller:
 
     def _reconcile(self) -> bool:
         incomplete = False
-        # ponytail: pairwise scan; replace with indexed prefix discovery only if CPE count makes it matter.
         for cpe in self.cpes.values():
             cpe.data = self._get(cpe.url)
         if len(self.cpes) < 2:
             return False
         LOGGER.info("Reconciling tunnels for %d CPEs", len(self.cpes))
         cpes = list(self.cpes.values())
+        wan_states = {cpe.id: self._wan_states(cpe) for cpe in cpes}
         for local in cpes:
             local_data = self._sdwan(local.data)
             local_tunnels = local_data.get("overlay", {}).get("tunnel", [])
@@ -419,28 +454,41 @@ class Controller:
                 if not remote_tunnel:
                     LOGGER.warning("Skipping %s/%s: remote tunnel %s/%s was not found", local.id, tunnel["name"], remote_id, remote_name)
                     continue
-                bind_wan_link = remote_tunnel.get("bind-wan-link")
-                if not bind_wan_link:
+                remote_bind = remote_tunnel.get("bind-wan-link")
+                if not remote_bind:
                     LOGGER.warning("Skipping %s/%s: remote tunnel has no bind-wan-link", local.id, tunnel["name"])
                     continue
-                peer_address = self._wan_address(remote, bind_wan_link)
-                if (not peer_address or not remote_tunnel.get("local-public-key") or not remote_tunnel.get("local-address")):
+                remote_wan = wan_states[remote.id].get(remote_bind) or {}
+                remote_ip = remote_wan.get("ipv4-address")
+                if not remote_ip or not remote_tunnel.get("local-public-key") or not remote_tunnel.get("local-address"):
                     LOGGER.info("Peer data not ready for %s/%s; reconciliation will retry", local.id, tunnel["name"])
                     incomplete = True
                     continue
+                local_bind = tunnel.get("bind-wan-link")
+                local_wan = wan_states[local.id].get(local_bind) if local_bind else None
+                use_relay = bool(local_wan) and self._needs_relay(local_wan, remote_wan)
+                if use_relay:
+                    peer_port = self._resolve_relay_port(tunnel, remote_tunnel)
+                    if peer_port is None:
+                        LOGGER.warning("Skipping %s/%s: no relay port configured", local.id, tunnel["name"])
+                        continue
+                    peer_address = self.relay_host
+                else:
+                    peer_address = remote_ip
+                    peer_port = int(remote_tunnel.get("local-port") or 51820)
                 remote_lan_links = self._sdwan(remote.data).get("interfaces", {}).get("lan", {}).get("lan-link", [])
                 allowed_prefix = [remote_lan_links[0]["ipv4-prefix"]] if remote_lan_links and remote_lan_links[0].get("ipv4-prefix") else remote_tunnel.get("advertised-prefix", [])
                 updated = dict(tunnel)
                 updated.pop("local-public-key", None)
                 updated["resolved-peer"] = {
                     "peer-address": peer_address,
-                    "peer-port": remote_tunnel.get("local-port", 51820),
+                    "peer-port": peer_port,
                     "peer-public-key": remote_tunnel["local-public-key"],
                     "peer-local-address": remote_tunnel.get("local-address"),
                     "allowed-prefix": allowed_prefix,
                 }
                 self._patch(local.url, {"sdwan-cpe:sdwan": {"overlay": {"tunnel": [updated]}}})
-                LOGGER.info("Configured %s/%s -> %s/%s", local.id, tunnel["name"], remote.id, remote_tunnel["name"])
+                LOGGER.info("Configured %s/%s -> %s/%s (%s %s:%s)", local.id, tunnel["name"], remote.id, remote_tunnel["name"], "relay" if use_relay else "direct", peer_address, peer_port)
         for cpe in cpes:
             cpe.data = self._get(cpe.url)
         return incomplete
@@ -583,8 +631,15 @@ if __name__ == "__main__":
     parser.add_argument("--listen-ip", default="127.0.0.1", help="Controller bind address")
     parser.add_argument("--listen-port", type=int, default=9000, help="Controller HTTP port")
     parser.add_argument("--clixon-port", type=int, default=8383, help="RESTCONF port on each CPE")
+    parser.add_argument("--relay-host", default=os.environ.get("SDWAN_RELAY_HOST"), help="Relay IPv4 for NAT-blocked tunnels")
+    parser.add_argument("--relay-ports", default=os.environ.get("SDWAN_RELAY_PORTS", ""), help="Comma-separated tunnel:port relay mappings")
     parser.add_argument("--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING", "ERROR"))
     args = parser.parse_args()
     logging.basicConfig(level=getattr(logging, args.log_level), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    LOGGER.info("Listening on %s:%d; CPE RESTCONF port=%d", args.listen_ip, args.listen_port, args.clixon_port)
-    serve(Controller(args.clixon_port), args.listen_ip, args.listen_port).serve_forever()
+    try:
+        relay_host = _validate_relay_host(args.relay_host)
+        relay_ports = _parse_relay_ports(args.relay_ports)
+    except ValueError as exc:
+        parser.error(str(exc))
+    LOGGER.info("Listening on %s:%d; CPE RESTCONF port=%d; relay=%s", args.listen_ip, args.listen_port, args.clixon_port, relay_host or "disabled")
+    serve(Controller(args.clixon_port, relay_host, relay_ports), args.listen_ip, args.listen_port).serve_forever()
